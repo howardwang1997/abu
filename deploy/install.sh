@@ -1,14 +1,13 @@
 #!/usr/bin/env bash
-# 在阿里云轻量应用服务器(Ubuntu/Debian)上一键安装。
+# 在阿里云轻量应用服务器上一键安装(支持 Alibaba Cloud Linux 3 / RHEL 系 + Ubuntu/Debian)。
 # 使用前提:
-#   - 你已经把仓库放到 /opt/abu(scp 或 git clone)
+#   - 你已经把仓库放到 $REPO_DIR(默认 /opt/abu,可通过环境变量覆盖)
 #   - 你已经在阿里云控制台开放了 80/443 端口
 #   - 以 root 或 sudo 用户运行
 #
 # 使用方式:
 #   sudo bash deploy/install.sh <PUBLIC_IP> <DASHSCOPE_API_KEY>
-# 示例:
-#   sudo bash deploy/install.sh 47.100.200.30 sk-xxxxxxxxxxxxxxxxxxxx
+#   REPO_DIR=/home/admin/abu sudo -E bash deploy/install.sh 8.219.181.133 sk-xxx
 set -euo pipefail
 
 if [ "$#" -lt 2 ]; then
@@ -28,23 +27,27 @@ if [ ! -d "$REPO_DIR/server" ]; then
     exit 1
 fi
 
-echo "[1/6] apt 安装 caddy ffmpeg curl"
-apt update
-DEBIAN_FRONTEND=noninteractive apt install -y caddy ffmpeg curl
+VENV_DIR="${VENV_DIR:-/opt/abu-venv}"
 
-echo "[2/6] 装 Miniconda(如果还没装)"
-if [ ! -d /root/miniconda3 ]; then
-    curl -fsSL -o /tmp/miniconda.sh https://repo.anaconda.com/miniconda/Miniconda3-latest-Linux-x86_64.sh
-    bash /tmp/miniconda.sh -b -p /root/miniconda3
-    rm /tmp/miniconda.sh
+echo "[1/6] 装系统包(caddy / python3.11 / pip)"
+if command -v dnf >/dev/null 2>&1; then
+    dnf install -y caddy python3.11 python3.11-pip curl
+elif command -v apt >/dev/null 2>&1; then
+    apt update
+    DEBIAN_FRONTEND=noninteractive apt install -y caddy python3.11 python3.11-venv curl
+else
+    echo "ERROR: 不支持的包管理器(既不是 dnf 也不是 apt)" >&2
+    exit 1
 fi
-export PATH=/root/miniconda3/bin:$PATH
 
-echo "[3/6] 创建 conda 环境 abu + 装依赖"
-if ! /root/miniconda3/bin/conda env list | grep -q '^abu '; then
-    /root/miniconda3/bin/conda create -n abu python=3.11 -y
+echo "[2/6] 创建 venv($VENV_DIR)"
+if [ ! -d "$VENV_DIR" ]; then
+    python3.11 -m venv "$VENV_DIR"
 fi
-/root/miniconda3/envs/abu/bin/pip install -e "$REPO_DIR/server"
+"$VENV_DIR/bin/pip" install -U pip
+
+echo "[3/6] 装 server 依赖"
+"$VENV_DIR/bin/pip" install -e "$REPO_DIR/server"
 
 echo "[4/6] 写 /etc/abu.env"
 umask 077
@@ -56,10 +59,11 @@ chmod 600 "$ENV_FILE"
 
 echo "[5/6] 配置 Caddy + systemd"
 sed "s/1-2-3-4.sslip.io/${DOMAIN}/" "$REPO_DIR/deploy/Caddyfile" > /etc/caddy/Caddyfile
-# systemd unit:WorkingDirectory 改成实际 REPO_DIR
-sed "s|WorkingDirectory=.*|WorkingDirectory=${REPO_DIR}/server|" "$REPO_DIR/deploy/abu.service" > /etc/systemd/system/abu.service
+# systemd unit:替换 WorkingDirectory 和 ExecStart 的 venv 路径
+sed -e "s|WorkingDirectory=.*|WorkingDirectory=${REPO_DIR}/server|" \
+    -e "s|ExecStart=/opt/abu-venv|ExecStart=${VENV_DIR}|" \
+    "$REPO_DIR/deploy/abu.service" > /etc/systemd/system/abu.service
 mkdir -p /tmp/abu
-chown -R "${SUDO_USER:-root}:${SUDO_USER:-root}" /tmp/abu
 
 systemctl daemon-reload
 systemctl enable --now caddy abu

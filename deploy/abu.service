@@ -5,13 +5,12 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-# 装好 conda 环境 abu 之后改成实际路径
+# install.sh 会替换这两个路径(WorkingDirectory 和 ExecStart 的 venv 前缀)
 WorkingDirectory=/opt/abu/server
 EnvironmentFile=/etc/abu.env
-ExecStart=/root/miniconda3/envs/abu/bin/uvicorn main:app --host 127.0.0.1 --port 8000
+ExecStart=/opt/abu-venv/bin/uvicorn main:app --host 127.0.0.1 --port 8000
 Restart=on-failure
 RestartSec=3
-# 临时音频文件目录,跟 main.py 里的 AUDIO_DIR 一致
 ReadWritePaths=/tmp/abu
 
 [Install]
