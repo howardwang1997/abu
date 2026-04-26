@@ -1,0 +1,142 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>Abu 说话试试</title>
+<style>
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { margin: 0; padding: 0; height: 100%; }
+  body {
+    font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+    background: #f7f7f7; color: #222;
+    display: flex; flex-direction: column; align-items: center; justify-content: space-between;
+    padding: 24px 16px; gap: 16px;
+  }
+  #out {
+    width: 100%; max-width: 600px; min-height: 28vh; flex: 1;
+    background: #fff; border-radius: 16px; padding: 20px;
+    font-size: 28px; line-height: 1.6; word-break: break-all;
+    box-shadow: 0 2px 8px rgba(0,0,0,.05); overflow-y: auto;
+  }
+  #out .placeholder { color: #aaa; font-size: 22px; }
+  #out .meta { color: #999; font-size: 16px; margin-top: 8px; }
+  #out .err { color: #c33; }
+  #btn {
+    width: 220px; height: 220px; border-radius: 50%; border: none;
+    background: #2b7cff; color: #fff; font-size: 32px; font-weight: 600;
+    box-shadow: 0 6px 20px rgba(43,124,255,.35);
+    user-select: none; touch-action: none; cursor: pointer;
+    transition: transform .08s, background .15s;
+  }
+  #btn.recording { background: #e23; transform: scale(1.05); }
+  #btn.busy { background: #888; }
+  #btn:disabled { opacity: .6; }
+  #hint { color: #666; font-size: 16px; }
+</style>
+</head>
+<body>
+  <div id="out"><div class="placeholder">按住下面按钮说话,松开看结果</div></div>
+  <button id="btn">按住说话</button>
+  <div id="hint">第一次用会问要不要开麦克风,选"允许"</div>
+
+<script>
+const out = document.getElementById('out');
+const btn = document.getElementById('btn');
+const hint = document.getElementById('hint');
+
+let recorder = null;
+let chunks = [];
+let stream = null;
+let mime = '';
+
+function setOut(html) { out.innerHTML = html; }
+function showText(text, meta) {
+  const safe = text ? text.replace(/</g, '&lt;') : '<span class="placeholder">(没有识别到内容)</span>';
+  setOut(`<div>${safe}</div><div class="meta">${meta}</div>`);
+}
+function showErr(msg) { setOut(`<div class="err">出错了:${msg}</div>`); }
+
+function pickMime() {
+  const candidates = [
+    'audio/webm;codecs=opus',
+    'audio/webm',
+    'audio/mp4',
+    'audio/aac',
+  ];
+  for (const m of candidates) {
+    if (window.MediaRecorder && MediaRecorder.isTypeSupported(m)) return m;
+  }
+  return '';
+}
+
+async function ensureStream() {
+  if (stream) return stream;
+  stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  return stream;
+}
+
+async function start() {
+  if (recorder && recorder.state === 'recording') return;
+  try {
+    await ensureStream();
+  } catch (e) {
+    showErr('没法打开麦克风,请检查浏览器权限。' + (e.message || ''));
+    return;
+  }
+  mime = pickMime();
+  chunks = [];
+  recorder = new MediaRecorder(stream, mime ? { mimeType: mime } : {});
+  recorder.ondataavailable = (e) => { if (e.data.size > 0) chunks.push(e.data); };
+  recorder.onstop = upload;
+  recorder.start();
+  btn.classList.add('recording');
+  btn.textContent = '松开发送';
+  hint.textContent = '正在录音…';
+}
+
+function stop() {
+  if (!recorder || recorder.state !== 'recording') return;
+  recorder.stop();
+  btn.classList.remove('recording');
+  btn.classList.add('busy');
+  btn.textContent = '识别中…';
+  btn.disabled = true;
+  hint.textContent = '上传中,请稍候';
+}
+
+async function upload() {
+  const blob = new Blob(chunks, { type: mime || 'audio/webm' });
+  const ext = (mime.includes('mp4') || mime.includes('aac')) ? 'mp4' : 'webm';
+  const fd = new FormData();
+  fd.append('audio', blob, `clip.${ext}`);
+  const t0 = performance.now();
+  try {
+    const r = await fetch('/api/transcribe', { method: 'POST', body: fd });
+    if (!r.ok) {
+      const msg = await r.text();
+      showErr(`服务返回 ${r.status}: ${msg.slice(0, 200)}`);
+    } else {
+      const data = await r.json();
+      const wall = Math.round(performance.now() - t0);
+      showText(data.text, `识别耗时 ${data.elapsed_ms}ms,总耗时 ${wall}ms`);
+    }
+  } catch (e) {
+    showErr(e.message || String(e));
+  } finally {
+    btn.classList.remove('busy');
+    btn.disabled = false;
+    btn.textContent = '按住说话';
+    hint.textContent = '可以再说一句';
+  }
+}
+
+btn.addEventListener('pointerdown', (e) => { e.preventDefault(); start(); });
+btn.addEventListener('pointerup',   (e) => { e.preventDefault(); stop(); });
+btn.addEventListener('pointerleave',(e) => { stop(); });
+btn.addEventListener('pointercancel',(e) => { stop(); });
+window.addEventListener('contextmenu', (e) => e.preventDefault());
+</script>
+</body>
+</html>

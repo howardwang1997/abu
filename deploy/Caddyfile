@@ -1,0 +1,10 @@
+# 把 1-2-3-4 换成你的服务器公网 IP,用短横线代替点
+# 例如 IP 47.100.200.30 → 47-100-200-30.sslip.io
+1-2-3-4.sslip.io {
+    encode zstd gzip
+    # 上传体积上限,普通几十秒录音远远够
+    request_body {
+        max_size 25MB
+    }
+    reverse_proxy 127.0.0.1:8000
+}
