@@ -1,5 +1,6 @@
 """Abu V1: Fun-ASR 1.5 湖南话识别测试服务后端。"""
 import asyncio
+import concurrent.futures
 import json
 import os
 import re
@@ -44,8 +45,8 @@ def serve_audio(filename: str):
     return FileResponse(path)
 
 
-@app.post("/api/transcribe")
-def transcribe(audio: UploadFile):
+def _save_audio(audio: UploadFile) -> tuple[Path, str]:
+    """把上传的音频写到 AUDIO_DIR/<uuid>.<ext>,返回 path 和 file_url。"""
     ext = (audio.filename or "").rsplit(".", 1)[-1].lower()
     if ext not in {"webm", "mp4", "m4a", "wav", "mp3", "ogg"}:
         ext = "webm"
@@ -53,45 +54,96 @@ def transcribe(audio: UploadFile):
     path = AUDIO_DIR / name
     path.write_bytes(audio.file.read())
     size = path.stat().st_size
-    print(f"[abu] saved {name} size={size}B")
+    print(f"[abu] saved {name} size={size}B", flush=True)
+    return path, f"{PUBLIC_BASE_URL}/audio/{name}"
 
-    file_url = f"{PUBLIC_BASE_URL}/audio/{name}"
+
+def _call_fun_asr(file_url: str) -> dict:
+    """fun-asr 文件识别。返回 {text, elapsed_ms, error?}。"""
     started = time.time()
     try:
-        print(f"[abu] submit -> {file_url}")
-        task = Transcription.async_call(
-            model="fun-asr",
-            file_urls=[file_url],
-            language_hints=["zh"],
-        )
+        task = Transcription.async_call(model="fun-asr", file_urls=[file_url], language_hints=["zh"])
         if task.status_code != HTTPStatus.OK or task.output is None:
-            raise HTTPException(500, f"dashscope submit failed: {task.message}")
+            return {"text": "", "elapsed_ms": int((time.time() - started) * 1000),
+                    "error": f"submit failed: {task.message}"}
         task_id = task.output.task_id
-        print(f"[abu] task_id={task_id} submit_took={time.time() - started:.2f}s, waiting...")
         resp = Transcription.wait(task=task_id)
-        wait_secs = time.time() - started
         if resp.status_code != HTTPStatus.OK:
-            raise HTTPException(500, f"dashscope error: {resp.message}")
-
+            return {"text": "", "elapsed_ms": int((time.time() - started) * 1000),
+                    "error": f"wait error: {resp.message}"}
         results = resp.output.results or []
         if not results:
-            print(f"[abu] task={task_id} no results, total={wait_secs:.2f}s")
-            return JSONResponse({"text": "", "elapsed_ms": int(wait_secs * 1000)})
-
+            return {"text": "", "elapsed_ms": int((time.time() - started) * 1000)}
         result = results[0]
         if result.get("subtask_status") != "SUCCEEDED":
-            raise HTTPException(500, f"transcription failed: {result.get('message', 'unknown')}")
-
-        transcription_url = result["transcription_url"]
+            return {"text": "", "elapsed_ms": int((time.time() - started) * 1000),
+                    "error": result.get("message") or "subtask failed"}
         with httpx.Client(timeout=30) as client:
-            r = client.get(transcription_url)
+            r = client.get(result["transcription_url"])
             r.raise_for_status()
             payload = r.json()
-
         text = "\n".join(t.get("text", "") for t in payload.get("transcripts", [])).strip()
+        return {"text": text, "elapsed_ms": int((time.time() - started) * 1000)}
+    except Exception as e:
+        return {"text": "", "elapsed_ms": int((time.time() - started) * 1000), "error": repr(e)}
+
+
+def _call_qwen3_asr(file_url: str) -> dict:
+    """qwen3-asr-flash via MultiModalConversation。返回同样结构。"""
+    started = time.time()
+    try:
+        resp = dashscope.MultiModalConversation.call(
+            model="qwen3-asr-flash",
+            messages=[
+                {"role": "system", "content": [{"text": ""}]},
+                {"role": "user", "content": [{"audio": file_url}]},
+            ],
+            result_format="message",
+            asr_options={"enable_lid": True, "enable_itn": True},
+        )
         elapsed_ms = int((time.time() - started) * 1000)
-        print(f"[abu] task={task_id} done elapsed={elapsed_ms}ms text={text[:80]!r}")
-        return {"text": text, "elapsed_ms": elapsed_ms}
+        if resp.status_code != HTTPStatus.OK:
+            return {"text": "", "elapsed_ms": elapsed_ms, "error": str(resp.message or resp.code)}
+        choice = (resp.output.get("choices") or [{}])[0]
+        content = choice.get("message", {}).get("content") or []
+        text = (content[0] or {}).get("text", "") if content else ""
+        return {"text": text.strip(), "elapsed_ms": elapsed_ms}
+    except Exception as e:
+        return {"text": "", "elapsed_ms": int((time.time() - started) * 1000), "error": repr(e)}
+
+
+@app.post("/api/transcribe")
+def transcribe(audio: UploadFile):
+    path, file_url = _save_audio(audio)
+    try:
+        print(f"[abu] fun-asr submit -> {file_url}", flush=True)
+        result = _call_fun_asr(file_url)
+        if result.get("error"):
+            raise HTTPException(500, f"transcription failed: {result['error']}")
+        print(f"[abu] fun-asr done elapsed={result['elapsed_ms']}ms text={result['text'][:80]!r}", flush=True)
+        return result
+    finally:
+        path.unlink(missing_ok=True)
+
+
+@app.post("/api/transcribe-compare")
+def transcribe_compare(audio: UploadFile):
+    """同一段音频并行跑 fun-asr 和 qwen3-asr-flash,返回两边结果。"""
+    path, file_url = _save_audio(audio)
+    try:
+        print(f"[abu] compare submit -> {file_url}", flush=True)
+        # 关键:并行!两个 SDK 调用都是阻塞的,放线程池里跑
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            fut_fun = pool.submit(_call_fun_asr, file_url)
+            fut_qwen = pool.submit(_call_qwen3_asr, file_url)
+            # qwen 比 fun-asr 完得早就先走,fun 慢也得等到它返回
+            # 但要确保 finally 删文件之前两个都完成 — wait 一下
+            fun_result = fut_fun.result(timeout=60)
+            qwen_result = fut_qwen.result(timeout=60)
+        print(f"[abu] compare done fun={fun_result['elapsed_ms']}ms qwen={qwen_result['elapsed_ms']}ms", flush=True)
+        print(f"       fun  : {fun_result['text'][:80]!r}", flush=True)
+        print(f"       qwen3: {qwen_result['text'][:80]!r}", flush=True)
+        return {"fun_asr": fun_result, "qwen3_asr": qwen_result}
     finally:
         path.unlink(missing_ok=True)
 

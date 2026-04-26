@@ -23,6 +23,14 @@
   #out .placeholder { color: #aaa; font-size: 22px; }
   #out .meta { color: #999; font-size: 16px; margin-top: 8px; }
   #out .err { color: #c33; }
+  #out .compare { display: flex; flex-direction: column; gap: 14px; }
+  #out .card { background: #f3f6fb; border-radius: 12px; padding: 14px 16px; }
+  #out .card.win { background: #eafbe9; border: 1px solid #6c6; }
+  #out .card .name { font-size: 16px; color: #557; font-weight: 600; margin-bottom: 6px; }
+  #out .card .text { font-size: 24px; line-height: 1.5; }
+  #out .card .meta { font-size: 14px; color: #888; margin-top: 6px; }
+  #toggle-row { display: flex; align-items: center; gap: 8px; font-size: 16px; color: #666; }
+  #toggle-row input { width: 18px; height: 18px; }
   #btn {
     width: 220px; height: 220px; border-radius: 50%; border: none;
     background: #2b7cff; color: #fff; font-size: 32px; font-weight: 600;
@@ -38,6 +46,7 @@
 </head>
 <body>
   <div id="out"><div class="placeholder">按住下面按钮说话,松开看结果</div></div>
+  <label id="toggle-row"><input type="checkbox" id="cmp"> 对比模式(同时跑 fun-asr 和 qwen3-asr)</label>
   <button id="btn">按住说话</button>
   <div id="hint">第一次用会问要不要开麦克风,选"允许"</div>
 
@@ -52,11 +61,27 @@ let stream = null;
 let mime = '';
 
 function setOut(html) { out.innerHTML = html; }
+function esc(s) { return (s || '').replace(/</g, '&lt;'); }
 function showText(text, meta) {
-  const safe = text ? text.replace(/</g, '&lt;') : '<span class="placeholder">(没有识别到内容)</span>';
+  const safe = text ? esc(text) : '<span class="placeholder">(没有识别到内容)</span>';
   setOut(`<div>${safe}</div><div class="meta">${meta}</div>`);
 }
 function showErr(msg) { setOut(`<div class="err">出错了:${msg}</div>`); }
+function showCompare(funR, qwenR, wallMs) {
+  const card = (name, r) => {
+    const text = r.error
+      ? `<span class="err">出错:${esc(r.error)}</span>`
+      : (r.text ? esc(r.text) : '<span class="placeholder">(空)</span>');
+    return `<div class="card"><div class="name">${name}</div>
+      <div class="text">${text}</div>
+      <div class="meta">${r.elapsed_ms} ms</div></div>`;
+  };
+  setOut(`<div class="compare">
+    ${card('fun-asr 1.5', funR)}
+    ${card('qwen3-asr-flash', qwenR)}
+    <div class="meta">总耗时 ${wallMs} ms(两家并行,以慢的为准)</div>
+  </div>`);
+}
 
 function pickMime() {
   const candidates = [
@@ -112,15 +137,21 @@ async function upload() {
   const fd = new FormData();
   fd.append('audio', blob, `clip.${ext}`);
   const t0 = performance.now();
+  const compare = document.getElementById('cmp').checked;
+  const url = compare ? '/api/transcribe-compare' : '/api/transcribe';
   try {
-    const r = await fetch('/api/transcribe', { method: 'POST', body: fd });
+    const r = await fetch(url, { method: 'POST', body: fd });
+    const wall = Math.round(performance.now() - t0);
     if (!r.ok) {
       const msg = await r.text();
       showErr(`服务返回 ${r.status}: ${msg.slice(0, 200)}`);
     } else {
       const data = await r.json();
-      const wall = Math.round(performance.now() - t0);
-      showText(data.text, `识别耗时 ${data.elapsed_ms}ms,总耗时 ${wall}ms`);
+      if (compare) {
+        showCompare(data.fun_asr, data.qwen3_asr, wall);
+      } else {
+        showText(data.text, `识别耗时 ${data.elapsed_ms}ms,总耗时 ${wall}ms`);
+      }
     }
   } catch (e) {
     showErr(e.message || String(e));
